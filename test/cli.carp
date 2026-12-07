@@ -1,6 +1,7 @@
 (load "../cli.carp")
 (load "Test.carp")
 (use Test)
+(add-cflag "-D LOG_MEMORY")
 
 ; a small git-like app reused by the subcommand tests below
 
@@ -63,6 +64,11 @@
       (CLI.Dispatch.Failure e) (Result.Error e)
       (CLI.Dispatch.CommandHelp _) (Result.Error @"")
       (CLI.Dispatch.AppHelp) (Result.Error @""))))
+
+(defn leaked-by [p args]
+  (let-do [before (Debug.memory-balance)]
+    (ignore (flat-parse p args))
+    (- (Debug.memory-balance) before)))
 
 ; the completion tests below assert on generated script text; `String.contains?`
 ; takes a character, so substring search is spelled out here
@@ -1050,6 +1056,13 @@
           &(CLI.Type.str &(Map.get &m "kind"))
           "a valid value set through a bundle passes validation")
       (Result.Error _) (assert-true test false "-ky unexpectedly errored")))
+
+  (assert-equal test
+    &[0l 0l 0l]
+    &(Array.copy-map
+      &(fn [args] (leaked-by &strict-parser args))
+      &[[@"-amb" @"-ky"] [@"-amb" @"-kz"] [@"-amb" @"--bogus"]])
+    "parsing frees everything on success, a rejected value and an unknown option")
 
   ; ---------------------------------------------------------------------------
   ; App / subcommands
