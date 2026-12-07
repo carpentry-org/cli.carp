@@ -224,9 +224,9 @@ please use [`pos-str`](CLI.html#pos-str), [`pos-int`](CLI.html#pos-int), or
                 k (Pair.a e)
                 v (Pair.b (Pair.b e))]
             (when (or (= (Pair.a k) s) (= (Pair.b k) s))
-              (match @v
+              (match-ref v
                 (Maybe.Just value)
-                  (do (set! found (Array.contains? vs &value)) (break))
+                  (do (set! found (Array.contains? vs value)) (break))
                 (Maybe.Nothing) (break)))))
         found))
 
@@ -441,12 +441,13 @@ Options:" (StaticArray.unsafe-nth &System.args 0) &(options-str p) (Parser.descr
              res (the (Result Bool String) (Result.Success true))
              options (Parser.options p)
              positionals (Parser.positionals p)
+             i 0
              pos-idx 0
              opts-ended false
              pos-results (Array.copy-map
                &(fn [_p] (the (Maybe CLI.Type) (Maybe.Nothing)))
                positionals)]
-      (for [i 0 (Array.length args)]
+      (while-do (and (Result.success? &res) (< i (Array.length args)))
         (let [x (Array.unsafe-nth args i)]
           (cond
             (and (not opts-ended) (= x "--")) (set! opts-ended true)
@@ -484,16 +485,12 @@ Options:" (StaticArray.unsafe-nth &System.args 0) &(options-str p) (Parser.descr
                                          (Maybe.Nothing) "true"))))
                       (match-ref &v
                         (Maybe.Just val)
-                          (unless-do (CmdMap.put! &values &k val)
-                            (set! res (Result.Error (invalid-value &k val)))
-                            (break))
+                          (unless (CmdMap.put! &values &k val)
+                            (set! res (Result.Error (invalid-value &k val))))
                         (Maybe.Nothing)
-                          (do
-                            (set! res
-                                  (Result.Error (fmt "No value for: %s" &flag)))
-                            (break))))
-                  (or (= &k "help") (= &k "h"))
-                    (do (set! res (Result.Error @"")) (break))
+                          (set! res
+                                (Result.Error (fmt "No value for: %s" &flag)))))
+                  (or (= &k "help") (= &k "h")) (set! res (Result.Error @""))
                   (and (Maybe.nothing? &eq)
                        (not (empty? &k))
                        (not (starts-with? x "--")))
@@ -508,12 +505,9 @@ Options:" (StaticArray.unsafe-nth &System.args 0) &(options-str p) (Parser.descr
                           known (or (= stop n) (CmdMap.short? &values &c))]
                       (cond
                         (and (not known) (= &c "h"))
-                          (do (set! res (Result.Error @"")) (break))
+                          (set! res (Result.Error @""))
                         (not known)
-                          (do
-                            (set! res
-                                  (Result.Error (fmt "Unknown option: %s" x)))
-                            (break))
+                          (set! res (Result.Error (fmt "Unknown option: %s" x)))
                         (do
                           (for [j 0 stop]
                             (let [b (String.byte-slice &k j (Int.inc j))]
@@ -524,73 +518,60 @@ Options:" (StaticArray.unsafe-nth &System.args 0) &(options-str p) (Parser.descr
                             (not (empty? &rest))
                               (do
                                 (when (Maybe.just? &v) (set! i (Int.dec i)))
-                                (unless-do (CmdMap.put! &values &c &rest)
+                                (unless (CmdMap.put! &values &c &rest)
                                   (set! res
-                                        (Result.Error (invalid-value &c &rest)))
-                                  (break)))
+                                        (Result.Error (invalid-value &c &rest)))))
                             (match-ref &v
                               (Maybe.Just val)
-                                (unless-do (CmdMap.put! &values &c val)
+                                (unless (CmdMap.put! &values &c val)
                                   (set! res
-                                        (Result.Error (invalid-value &c val)))
-                                  (break))
+                                        (Result.Error (invalid-value &c val))))
                               (Maybe.Nothing)
-                                (do
-                                  (set! res
-                                        (Result.Error (fmt "No value for: %s" &c)))
-                                  (break)))))))
-                  (do
-                    (set! res (Result.Error (fmt "Unknown option: %s" x)))
-                    (break))))
+                                (set! res
+                                      (Result.Error (fmt "No value for: %s" &c))))))))
+                  (set! res (Result.Error (fmt "Unknown option: %s" x)))))
             (< pos-idx (length positionals))
               (let-do [pos (unsafe-nth positionals pos-idx)]
                 (match (Tag.to-type @(Positional.type- pos) x)
                   (Maybe.Just val)
                     (Array.aset! &pos-results pos-idx (Maybe.Just val))
                   (Maybe.Nothing)
-                    (do
-                      (set! res
-                            (Result.Error (invalid-value (Positional.name pos) x)))
-                      (break)))
+                    (set! res
+                          (Result.Error (invalid-value (Positional.name pos) x))))
                 (set! pos-idx (Int.inc pos-idx)))
-            (do
-              (set! res (Result.Error (fmt "Unexpected argument: %s" x)))
-              (break)))))
-      (when (Result.success? &res)
-        (for [i 0 (length options)]
+            (set! res (Result.Error (fmt "Unexpected argument: %s" x)))))
+        (set! i (Int.inc i)))
+      (for [i 0 (length options)]
+        (when (Result.success? &res)
           (let [o (unsafe-nth options i)]
             (cond
               (and @(Option.required? o)
                    (not (CmdMap.set? &values (Option.long o))))
-                (do
-                  (set! res
-                        (Result.Error
-                          (fmt "Required option missing: --%s" (Option.long o))))
-                  (break))
+                (set! res
+                      (Result.Error
+                        (fmt "Required option missing: --%s" (Option.long o))))
               (Maybe.just? (Option.options o))
                 (match @(Option.options o)
                   (Maybe.Just opts)
-                    (unless-do (CmdMap.in? &values (Option.long o) &opts)
+                    (unless (CmdMap.in? &values (Option.long o) &opts)
                       (set! res
                             (Result.Error
                               (fmt
                                 "Option %s received an invalid option %s (Options are %s)"
                                 (Option.long o)
                                 &(Type.str &(CmdMap.get &values (Option.long o)))
-                                &(join ", " &(copy-map &Type.str &opts)))))
-                      (break))
+                                &(join ", " &(copy-map &Type.str &opts))))))
                   (Maybe.Nothing) ())
               ()))))
-      (when (Result.success? &res)
-        (for [i 0 (length positionals)]
+      (for [i 0 (length positionals)]
+        (when (Result.success? &res)
           (let [pos (unsafe-nth positionals i)]
-            (when-do (and @(Positional.required? pos)
-                          (not (Maybe.just? (unsafe-nth &pos-results i))))
+            (when (and @(Positional.required? pos)
+                       (not (Maybe.just? (unsafe-nth &pos-results i))))
               (set! res
                     (Result.Error
                       (fmt "Required argument missing: <%s>"
-                           (Positional.name pos))))
-              (break)))))
+                           (Positional.name pos))))))))
       (match res
         (Result.Success _)
           (let-do [m (CmdMap.to-map &values)]
