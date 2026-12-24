@@ -9,7 +9,8 @@
             (list 'copy description)
             required
             '(Maybe.Nothing)
-            '(Maybe.Nothing))
+            '(Maybe.Nothing)
+            false)
     (= (length default-options) 1)
       (list 'CLI.Option.init
             (list t)
@@ -18,7 +19,8 @@
             (list 'copy description)
             required
             (list 'Maybe.Just (list 'to-cli-type (car default-options)))
-            '(Maybe.Nothing))
+            '(Maybe.Nothing)
+            false)
     (list 'CLI.Option.init
           (list t)
           (list 'copy long)
@@ -29,7 +31,11 @@
           (list 'Maybe.Just
                 (list 'Array.copy-map
                       '(ref (fn [e] (to-cli-type @e)))
-                      (cadr default-options))))))
+                      (cadr default-options)))
+          false)))
+
+(definterface cli-many (Fn [a] a))
+(hidden cli-many)
 
 (defmodule CLI
   (use Array)
@@ -40,17 +46,32 @@
     (Floating [Double])
     (Str [String])
     (Boolean [Bool])
+    (Many [(Array (Box CLI.Type))])
     (None []))
 
   (defmodule Type
+    (register = (Fn [(Ref CLI.Type) (Ref CLI.Type)] Bool))
     (defn = [a b]
       (match @a
         (None) (match @b (None) true _ false)
         (Integer i) (match @b (Integer j) (= i j) _ false)
         (Floating f) (match @b (Floating g) (= f g) _ false)
         (Str s) (match @b (Str t) (= s t) _ false)
-        (Boolean p) (match @b (Boolean q) (= p q) _ false)))
+        (Boolean p) (match @b (Boolean q) (= p q) _ false)
+        (Many xs)
+          (match @b
+            (Many ys)
+              (let-do [same (= (Array.length &xs) (Array.length &ys))]
+                (for [i 0 (Array.length &xs)]
+                  (set! same
+                        (and same
+                             (CLI.Type.= (Box.peek (Array.unsafe-nth &xs i))
+                                         (Box.peek (Array.unsafe-nth &ys i))))))
+                same)
+            _ false)))
     (implements = CLI.Type.=)
+
+    (register str (Fn [(Ref CLI.Type)] String))
 
     ; `s` is caller-supplied and reaches C’s `printf` unchecked, so this
     ; implementation carries the interface’s hazard in full.
@@ -60,6 +81,7 @@
         (Floating f) (Double.unsafe-format s f)
         (Str s2) (String.unsafe-format s &s2)
         (Boolean b) (String.unsafe-format s (if b "true" "false"))
+        (Many _) (String.unsafe-format s &(Type.str t))
         (None) (String.unsafe-format s "none")))
     (implements unsafe-format CLI.Type.unsafe-format)
 
@@ -71,8 +93,21 @@
         (Type.Floating f) (Double.unsafe-format "%g" f)
         (Type.Str s) s
         (Type.Boolean b) (if b @"true" @"false")
+        (Type.Many vs)
+          (String.join ", "
+                       &(Array.copy-map &(fn [v] (Type.str (Box.peek v))) &vs))
         (Type.None) @"none"))
     (implements str CLI.Type.str)
+
+    (doc to-array
+      "returns every value `x` holds: all values of an argument built
+with [`many`](CLI.html#many), the one value of any other, and none for `None`,
+which is what `Map.get` returns for a key that isn’t in the map.")
+    (defn to-array [x]
+      (match x
+        (Many vs) (Array.copy-map &(fn [v] @(Box.peek v)) &vs)
+        (None) []
+        y [y]))
 
     (defn to-int [x] (match x (Integer l) (Long.to-int l) _ 0))
 
@@ -128,7 +163,13 @@
      description String
      required? Bool
      default (Maybe CLI.Type)
-     options (Maybe (Array CLI.Type))])
+     options (Maybe (Array CLI.Type))
+     many? Bool])
+
+  (defmodule Option
+    (hidden cli-many)
+    (defn cli-many [o] (set-many? o true))
+    (implements cli-many CLI.Option.cli-many))
 
   (doc Positional "is the positional argument type. To construct a `Positional`,
 please use [`pos-str`](CLI.html#pos-str), [`pos-int`](CLI.html#pos-int), or
@@ -137,7 +178,13 @@ please use [`pos-str`](CLI.html#pos-str), [`pos-int`](CLI.html#pos-int), or
     [type- CLI.Tag
      name String
      description String
-     required? Bool])
+     required? Bool
+     many? Bool])
+
+  (defmodule Positional
+    (hidden cli-many)
+    (defn cli-many [pos] (set-many? pos true))
+    (implements cli-many CLI.Positional.cli-many))
 
   (doc Parser "is the parser type. To construct a `Parser`, please use
 [`new`](CLI.html#new).")
@@ -171,7 +218,10 @@ please use [`pos-str`](CLI.html#pos-str), [`pos-int`](CLI.html#pos-int), or
     (defn put-empty [m o]
       (put m
            o
-           &(Pair.init-from-refs (CLI.Option.type- o) (CLI.Option.default o))))
+           &(Pair.init @(CLI.Option.type- o)
+                       (if @(CLI.Option.many? o)
+                         (Maybe.Just (CLI.Type.Many []))
+                         @(CLI.Option.default o)))))
 
     (defn contains? [m s]
       (let-do [found false
@@ -216,19 +266,14 @@ please use [`pos-str`](CLI.html#pos-str), [`pos-int`](CLI.html#pos-int), or
               (break))))
         res))
 
-    (defn in? [m s vs]
-      (let-do [found true
-               vals (values m)]
-        (for [i 0 (length vals)]
-          (let [e (unsafe-nth vals i)
-                k (Pair.a e)
-                v (Pair.b (Pair.b e))]
-            (when (or (= (Pair.a k) s) (= (Pair.b k) s))
-              (match-ref v
-                (Maybe.Just value)
-                  (do (set! found (Array.contains? vs value)) (break))
-                (Maybe.Nothing) (break)))))
-        found))
+    ; the values of `s` that are not in `vs`
+    (defn outside [m s vs]
+      (if (set? m s)
+        (copy-filter &(fn [v] (not (Array.contains? vs v)))
+                     &(CLI.Type.to-array (get m s)))
+        []))
+
+    (defn in? [m s vs] (empty? &(outside m s vs)))
 
     (defn type? [m s t]
       (let-do [found false
@@ -251,10 +296,24 @@ please use [`pos-str`](CLI.html#pos-str), [`pos-int`](CLI.html#pos-int), or
                 vp (Pair.b p)]
             (when-do (or (= (Pair.a k) s) (= (Pair.b k) s))
               (match (CLI.Tag.to-type @(Pair.a vp) v)
-                (Maybe.Just t) (Pair.set-b! vp (Maybe.Just t))
+                (Maybe.Just t)
+                  (match-ref (Pair.b vp)
+                    (Maybe.Just (CLI.Type.Many ts)) (push-back! ts (Box.init t))
+                    _ (Pair.set-b! vp (Maybe.Just t)))
                 (Maybe.Nothing) (set! ok false))
               (break))))
         ok))
+
+    ; a `many` option that got no value falls back to its default
+    (defn settle! [m i o]
+      (let [vp (Pair.b (unsafe-nth (values m) i))]
+        (match-ref (Pair.b vp)
+          (Maybe.Just (CLI.Type.Many ts))
+            (when (empty? ts)
+              (Pair.set-b! vp
+                           (Maybe.apply @(CLI.Option.default o)
+                                        &(fn [d] (CLI.Type.Many [(Box.init d)])))))
+          _ ())))
 
     (defn to-map [m]
       (let-do [result (the (Map String CLI.Type) {})
@@ -290,7 +349,8 @@ please use [`pos-str`](CLI.html#pos-str), [`pos-int`](CLI.html#pos-int), or
           '(CLI.Tag.TStr)
           (list 'copy n)
           (list 'copy desc)
-          req))
+          req
+          false))
 
   (doc pos-int "creates a positional integer argument.")
   (defmacro pos-int [n desc req]
@@ -298,7 +358,8 @@ please use [`pos-str`](CLI.html#pos-str), [`pos-int`](CLI.html#pos-int), or
           '(CLI.Tag.TInteger)
           (list 'copy n)
           (list 'copy desc)
-          req))
+          req
+          false))
 
   (doc pos-float "creates a positional floating point argument.")
   (defmacro pos-float [n desc req]
@@ -306,7 +367,23 @@ please use [`pos-str`](CLI.html#pos-str), [`pos-int`](CLI.html#pos-int), or
           '(CLI.Tag.TFloating)
           (list 'copy n)
           (list 'copy desc)
-          req))
+          req
+          false))
+
+  (doc many "lets an [`Option`](CLI.html#Option) or a
+[`Positional`](CLI.html#Positional) take several values:
+
+```clojure
+(CLI.add &(CLI.many (CLI.str \"exclude\" \"x\" \"what to skip\" false)))
+(CLI.add-pos &(CLI.many (CLI.pos-str \"file\" \"the files\" true)))
+```
+
+Every use of the option adds a value, and the positional takes every operand
+that is left. Only the last positional can be `many`: if another one follows it,
+[`parse`](CLI.html#parse) returns an error. A required argument needs at least
+one value, and a default only counts if no value is given. `CLI.Type.to-array`
+returns the values as an array.")
+  (defn many [x] (cli-many x))
 
   (doc bool "creates a boolean option.")
   (defmacro bool [long short description]
@@ -317,7 +394,8 @@ please use [`pos-str`](CLI.html#pos-str), [`pos-int`](CLI.html#pos-int), or
           (list 'copy description)
           false
           '(Maybe.Nothing)
-          '(Maybe.Nothing)))
+          '(Maybe.Nothing)
+          false))
 
   (doc str "creates a string option.")
   (defmacro str [long short description required :rest default-options]
@@ -341,19 +419,33 @@ please use [`pos-str`](CLI.html#pos-str), [`pos-int`](CLI.html#pos-int), or
                  required
                  default-options))
 
-  (private options-str)
+  (private pos-label)
+  (hidden pos-label)
+  (defn pos-label [pos]
+    (let [dots (if @(Positional.many? pos) "..." "")]
+      (if @(Positional.required? pos)
+        (fmt "<%s>%s" (Positional.name pos) dots)
+        (fmt "[%s]%s" (Positional.name pos) dots))))
+
+  (hidden pos-line)
+  (defn pos-line [pos]
+    (fmt "  %s: %s%s"
+         &(pos-label pos)
+         (Positional.description pos)
+         (if @(Positional.required? pos) " REQUIRED" "")))
+
   (hidden options-str)
   (defn options-str [p]
     (let-do [parts (copy-map
-               &(fn [o] (fmt "[-%s | --%s]" (Option.short o) (Option.long o)))
+               &(fn [o]
+                 (fmt "[-%s | --%s]%s"
+                      (Option.short o)
+                      (Option.long o)
+                      (if @(Option.many? o) "..." "")))
                (Parser.options p))]
       (for [i 0 (length (Parser.positionals p))]
-        (let [pos (unsafe-nth (Parser.positionals p) i)]
-          (set! parts
-                (push-back parts
-                           (if @(Positional.required? pos)
-                             (fmt "<%s>" (Positional.name pos))
-                             (fmt "[%s]" (Positional.name pos)))))))
+        (set! parts
+              (push-back parts (pos-label (unsafe-nth (Parser.positionals p) i)))))
       (join " " &parts)))
 
   (doc usage "takes a `Parser` `p` and prints its usage information.")
@@ -383,16 +475,7 @@ Options:" (StaticArray.unsafe-nth &System.args 0) &(options-str p) (Parser.descr
                                                                       0)
         (IO.println "Positional arguments:")
         (for [i 0 (length (Parser.positionals p))]
-          (let-do [pos (unsafe-nth (Parser.positionals p) i)]
-            (IO.print
-              &(if @(Positional.required? pos)
-                (fmt "  <%s>: %s REQUIRED"
-                     (Positional.name pos)
-                     (Positional.description pos))
-                (fmt "  [%s]: %s"
-                     (Positional.name pos)
-                     (Positional.description pos))))
-            (IO.println ""))))))
+          (IO.println &(pos-line (unsafe-nth (Parser.positionals p) i)))))))
 
   (private split-at-eq)
   (hidden split-at-eq)
@@ -426,6 +509,22 @@ Options:" (StaticArray.unsafe-nth &System.args 0) &(options-str p) (Parser.descr
   (hidden invalid-value)
   (defn invalid-value [name v] (fmt "Invalid value for %s: %s" name v))
 
+  (private check-order)
+  (hidden check-order)
+  ; an `Error` if a positional follows one that takes every value that is left
+  (defn check-order [positionals]
+    (let-do [res (the (Result Bool String) (Result.Success true))]
+      (for [i 1 (length positionals)]
+        (let [prev (unsafe-nth positionals (Int.dec i))]
+          (when-do (and (Result.success? &res) @(Positional.many? prev))
+            (set! res
+                  (Result.Error
+                    (fmt
+                      "Argument %s takes every value left, so %s cannot follow it"
+                      &(pos-label prev)
+                      &(pos-label (unsafe-nth positionals i))))))))
+      res))
+
   (hidden parse-from)
   ; the workhorse behind `parse` and `App` dispatch: parses an explicit argument
   ; array against `p`. Non-flag tokens fill positionals in order; flags and
@@ -438,14 +537,14 @@ Options:" (StaticArray.unsafe-nth &System.args 0) &(options-str p) (Parser.descr
   ; translates that empty-error signal into contextual help (see `Dispatch`).
   (defn parse-from [p args]
     (let-do [values (Parser.values p)
-             res (the (Result Bool String) (Result.Success true))
              options (Parser.options p)
              positionals (Parser.positionals p)
+             res (check-order positionals)
              i 0
              pos-idx 0
              opts-ended false
              pos-results (Array.copy-map
-               &(fn [_p] (the (Maybe CLI.Type) (Maybe.Nothing)))
+               &(fn [_p] (the (Array (Box CLI.Type)) []))
                positionals)]
       (while-do (and (Result.success? &res) (< i (Array.length args)))
         (let [x (Array.unsafe-nth args i)]
@@ -534,16 +633,17 @@ Options:" (StaticArray.unsafe-nth &System.args 0) &(options-str p) (Parser.descr
               (let-do [pos (unsafe-nth positionals pos-idx)]
                 (match (Tag.to-type @(Positional.type- pos) x)
                   (Maybe.Just val)
-                    (Array.aset! &pos-results pos-idx (Maybe.Just val))
+                    (push-back! (unsafe-nth &pos-results pos-idx) (Box.init val))
                   (Maybe.Nothing)
                     (set! res
                           (Result.Error (invalid-value (Positional.name pos) x))))
-                (set! pos-idx (Int.inc pos-idx)))
+                (unless @(Positional.many? pos) (set! pos-idx (Int.inc pos-idx))))
             (set! res (Result.Error (fmt "Unexpected argument: %s" x)))))
         (set! i (Int.inc i)))
       (for [i 0 (length options)]
         (when (Result.success? &res)
-          (let [o (unsafe-nth options i)]
+          (let-do [o (unsafe-nth options i)]
+            (CmdMap.settle! &values i o)
             (cond
               (and @(Option.required? o)
                    (not (CmdMap.set? &values (Option.long o))))
@@ -559,7 +659,11 @@ Options:" (StaticArray.unsafe-nth &System.args 0) &(options-str p) (Parser.descr
                               (fmt
                                 "Option %s received an invalid option %s (Options are %s)"
                                 (Option.long o)
-                                &(Type.str &(CmdMap.get &values (Option.long o)))
+                                &(Type.str
+                                  (unsafe-first
+                                    &(CmdMap.outside &values
+                                                     (Option.long o)
+                                                     &opts)))
                                 &(join ", " &(copy-map &Type.str &opts))))))
                   (Maybe.Nothing) ())
               ()))))
@@ -567,7 +671,7 @@ Options:" (StaticArray.unsafe-nth &System.args 0) &(options-str p) (Parser.descr
         (when (Result.success? &res)
           (let [pos (unsafe-nth positionals i)]
             (when (and @(Positional.required? pos)
-                       (not (Maybe.just? (unsafe-nth &pos-results i))))
+                       (empty? (unsafe-nth &pos-results i)))
               (set! res
                     (Result.Error
                       (fmt "Required argument missing: <%s>"
@@ -576,13 +680,15 @@ Options:" (StaticArray.unsafe-nth &System.args 0) &(options-str p) (Parser.descr
         (Result.Success _)
           (let-do [m (CmdMap.to-map &values)]
             (for [i 0 (length positionals)]
-              (match @(unsafe-nth &pos-results i)
-                (Maybe.Just val)
+              (let [pos (unsafe-nth positionals i)
+                    given (unsafe-nth &pos-results i)]
+                (unless (empty? given)
                   (set! m
                         (Map.put m
-                                 (Positional.name (unsafe-nth positionals i))
-                                 &val))
-                (Maybe.Nothing) ()))
+                                 (Positional.name pos)
+                                 &(if @(Positional.many? pos)
+                                   (Type.Many @given)
+                                   @(Box.peek (unsafe-first given))))))))
             (Result.Success m))
         (Result.Error x) (Result.Error x)))))
 
@@ -602,6 +708,8 @@ skipping the program name.
 
 On success it returns a `Success` holding a `Map` from each long option (and
 positional argument name) to its value; unset values are absent from the map.
+If an option is given more than once, the last value wins, unless
+[`many`](CLI.html#many) makes it keep them all.
 Non-flag tokens fill positional arguments in the order they were added, and
 flags and positionals can be interleaved freely. A bare `--` ends option
 parsing — every following token becomes a positional even if it starts with `-`
@@ -944,12 +1052,14 @@ The script uses `mapfile`, so it needs bash 4 or newer.")
                   (not (CLI.option-takes-value? o)) @""
                   (empty? &vs) @":value:_files"
                   (fmt ":value:(%s)" &(word-list &vs)))
-                names (flag-names o)]
+                names (flag-names o)
+                star (if @(Option.many? o) @"*" @"")]
             (for [j 0 (length &names)]
               (set! out
                     (push-back out
                                (quoted
-                                 &(fmt "%s[%s]%s"
+                                 &(fmt "%s%s[%s]%s"
+                                       &star
                                        (unsafe-nth &names j)
                                        &(zsh-desc (Option.description o))
                                        &action)))))))
@@ -961,11 +1071,13 @@ The script uses `mapfile`, so it needs bash 4 or newer.")
           (set! out
                 (push-back out (quoted &(fmt "-h[%s]" &(zsh-desc (help-text)))))))
         (for [i 0 (length poss)]
-          (let [pos (unsafe-nth poss i)]
+          (let [pos (unsafe-nth poss i)
+                star (if @(Positional.many? pos) @"*" @"")]
             (set! out
                   (push-back out
                              (quoted
-                               &(fmt ":%s:_files"
+                               &(fmt "%s:%s:_files"
+                                     &star
                                      &(zsh-desc (Positional.name pos))))))))
         out))
 
@@ -1359,6 +1471,9 @@ manually.
 Booleans neither take defaults nor options. If a boolean flag receives a value,
 it will be read as true unless it’s the string `false`.
 
+An option holds one value, and the last one wins if it is given more than once.
+Wrap it in [`CLI.many`](CLI.html#many) to keep all of them.
+
 ## Positional Arguments
 
 Positional arguments are non-flag tokens matched by position. Build them with
@@ -1369,7 +1484,8 @@ Positional arguments are non-flag tokens matched by position. Build them with
 ```
 
 Add them to the parser with `CLI.add-pos`. Flags and positionals can be
-interleaved freely on the command line.
+interleaved freely on the command line. Wrap the last one in
+[`CLI.many`](CLI.html#many) to let it take every operand that is left.
 
 Once you’re done building your flag structure, you can run `CLI.parse`. It
 will not abort the program on error, instead it will tell you what went wrong
