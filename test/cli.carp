@@ -183,6 +183,54 @@
 
 (defn numeric-fish [] (CLI.Completion.fish &numeric-parser "tool"))
 
+; arguments that take several values, next to some that take one
+
+(def many-parser
+  (=> (CLI.new @"several values")
+      (CLI.add &(CLI.many (CLI.str "exclude" "x" "what to skip" false)))
+      (CLI.add &(CLI.many (CLI.bool "verbose" "v" "say more")))
+      (CLI.add
+        &(CLI.many
+          (CLI.str "mode" "m" "the modes" false @"fast" &[@"fast" @"slow"])))
+      (CLI.add &(CLI.str "out" "o" "the output" false))
+      (CLI.add &(CLI.bool "check" "k" "only check"))
+      (CLI.add-pos &(CLI.many (CLI.pos-str "file" "the files" true)))))
+
+(def many-ints-parser
+  (=> (CLI.new @"several numbers")
+      (CLI.add &(CLI.many (CLI.int "line" "l" "the lines" true)))
+      (CLI.add-pos &(CLI.pos-str "name" "a name" true))
+      (CLI.add-pos &(CLI.many (CLI.pos-int "num" "the numbers" false)))))
+
+(def wrong-order-parser
+  (=> (CLI.new @"wrong order")
+      (CLI.add-pos &(CLI.many (CLI.pos-str "file" "the files" true)))
+      (CLI.add-pos &(CLI.pos-str "dest" "the destination" false))))
+
+(def many-app (=> (CLI.App.new @"a tool") (CLI.App.add "fmt" &many-parser)))
+
+(defn many-zsh [] (CLI.Completion.zsh &many-parser "tool"))
+
+(defn many-app-zsh [] (CLI.Completion.App.zsh &many-app "tool"))
+
+; every value of `key`, joined by `|`, or the error
+
+(defn values-of [p args key]
+  (match (flat-parse p args)
+    (Result.Success m)
+      (String.join "|"
+                   &(Array.copy-map &CLI.Type.str
+                                    &(CLI.Type.to-array (Map.get &m key))))
+    (Result.Error e) e))
+
+(defn count-of [p args]
+  (match (flat-parse p args)
+    (Result.Success m) (Map.length &m)
+    (Result.Error _) -1))
+
+(defn strs [vs]
+  (CLI.Type.Many (Array.copy-map &(fn [v] (Box.init (CLI.Type.Str @v))) vs)))
+
 ; ---------------------------------------------------------------------------
 ; Type tests
 ; ---------------------------------------------------------------------------
@@ -1627,4 +1675,178 @@
 
   (assert-true test
     (has? &(numeric-fish) "-l 'rate' -s 'r' -d 'the rate' -x -a '0.5 1.5'")
-    "fish completes declared floating point values"))
+    "fish completes declared floating point values")
+
+  ; ---------------------------------------------------------------------------
+  ; Several values
+  ; ---------------------------------------------------------------------------
+
+  (assert-equal test
+    "a|b|c|d|e|f|g"
+    &(values-of &many-parser
+                &[@"-x"
+                  @"a"
+                  @"-xb"
+                  @"-x=c"
+                  @"--exclude"
+                  @"d"
+                  @"--exclude=e"
+                  @"-kx"
+                  @"f"
+                  @"-kxg"
+                  @"in"]
+                "exclude")
+    "every form of a repeated option adds a value, in order")
+
+  (assert-equal test
+    "true|true|true|false"
+    &(values-of &many-parser &[@"-vvv" @"--verbose=false" @"in"] "verbose")
+    "every use of a repeated boolean adds a value")
+
+  (assert-equal test
+    "b"
+    &(values-of &many-parser &[@"-o" @"a" @"-o" @"b" @"in"] "out")
+    "the last value of an ordinary option still wins")
+
+  (assert-equal test
+    "a|b|c"
+    &(values-of &many-parser &[@"a" @"-k" @"b" @"-o" @"out" @"c"] "file")
+    "the last positional takes every operand, also between options")
+
+  (assert-equal test
+    "a|-file|-k|--"
+    &(values-of &many-parser &[@"a" @"--" @"-file" @"-k" @"--"] "file")
+    "it takes every token after a bare --")
+
+  (assert-equal test
+    "1|-5|3"
+    &(values-of &many-ints-parser &[@"n" @"1" @"-5" @"-l7" @"3"] "num")
+    "it follows an ordinary positional and takes negative numbers")
+
+  (assert-true test
+    (match (flat-parse &many-parser &[@"a" @"-x" @"b"])
+      (Result.Success m)
+        (and (= &(Map.get &m "file") &(strs &[@"a"]))
+             (= &(Map.get &m "exclude") &(strs &[@"b"])))
+      (Result.Error _) false)
+    "a single value is in the map as a Many, too")
+
+  (assert-equal test
+    "Argument <file>... takes every value left, so [dest] cannot follow it"
+    &(values-of &wrong-order-parser &[@"--help"] "file")
+    "a positional after one that takes every operand is an error of the parser")
+
+  (assert-equal test
+    "Required argument missing: <file>"
+    &(values-of &many-parser &[@"-x" @"a"] "file")
+    "a required positional needs at least one value")
+
+  (assert-equal test
+    "Required option missing: --line"
+    &(values-of &many-ints-parser &[@"n" @"1"] "line")
+    "a required option needs at least one value")
+
+  (assert-equal test
+    &[@"fast" @"slow" @"slow|fast"]
+    &(Array.copy-map
+      &(fn [args] (values-of &many-parser args "mode"))
+      &[[@"in"] [@"-mslow" @"in"] [@"-mslow" @"-mfast" @"in"]])
+    "a default only counts when no value is given")
+
+  (assert-equal test
+    "Option mode received an invalid option nope (Options are fast, slow)"
+    &(values-of &many-parser &[@"-mslow" @"-mnope" @"-mfast" @"in"] "mode")
+    "every value is checked against the options, and the error names the wrong one")
+
+  (assert-equal test
+    &[@"Invalid value for num: two" @"Invalid value for l: x"]
+    &[(values-of &many-ints-parser &[@"n" @"1" @"two" @"3"] "num")
+      (values-of &many-ints-parser &[@"n" @"-l1" @"-lx"] "line")]
+    "a value that is not a number is an error after good ones")
+
+  (assert-equal test
+    &[2 2]
+    &[(count-of &many-parser &[@"in"])
+      (count-of &many-ints-parser &[@"n" @"-l1"])]
+    "no value and no default leave the key out of the map")
+
+  (assert-equal test
+    &[0l 0l 0l 0l]
+    &(Array.copy-map
+      &(fn [args] (leaked-by &many-parser args))
+      &[[@"a" @"b" @"-xc" @"-xd" @"-vv"]
+        [@"a" @"-mslow" @"-mnope"]
+        [@"a" @"b" @"-xc" @"--bogus"]
+        [@"-xc" @"-xd"]])
+    "several values are freed on success and on every error")
+
+  (assert-equal test
+    0l
+    (leaked-by &wrong-order-parser &[@"a"])
+    "so is the error about the order")
+
+  (let-do [res (CLI.App.parse-from &many-app &[@"fmt" @"a" @"-xc" @"b"])]
+    (match res
+      (CLI.Dispatch.Parsed pair)
+        (assert-equal test
+          "a, b"
+          &(CLI.Type.str &(Map.get (Pair.b &pair) "file"))
+          "a subcommand takes several files")
+      _ (assert-true test false "fmt a -xc b unexpectedly errored")))
+
+  (assert-equal test
+    &[true false false false false]
+    &[(= &(strs &[@"a" @"b"]) &(strs &[@"a" @"b"]))
+      (= &(strs &[@"a" @"b"]) &(strs &[@"a" @"c"]))
+      (= &(strs &[@"a" @"b"]) &(strs &[@"a"]))
+      (= &(strs &[@"a"]) &(strs &[@"a" @"b"]))
+      (= &(strs &[@"a"]) &(CLI.Type.Str @"a"))]
+    "Type.= compares the values of a Many")
+
+  (assert-equal test
+    &[@"a, b" @"<a, b>"]
+    &[(CLI.Type.str &(strs &[@"a" @"b"]))
+      (CLI.Type.unsafe-format "<%s>" &(strs &[@"a" @"b"]))]
+    "Type.str and Type.unsafe-format join the values of a Many")
+
+  (assert-true test
+    (and (= "" &(CLI.Type.to-str (strs &[@"a"])))
+         (and (= 0 (CLI.Type.to-int (strs &[@"1"])))
+              (not (CLI.Type.to-bool (strs &[@"true"])))))
+    "the other conversions of a Many give their zero")
+
+  (assert-equal test
+    &[2 1 0]
+    &[(Array.length &(CLI.Type.to-array (strs &[@"a" @"b"])))
+      (Array.length &(CLI.Type.to-array (CLI.Type.Str @"a")))
+      (Array.length &(CLI.Type.to-array (CLI.Type.None)))]
+    "Type.to-array gives all values, the one value, or none")
+
+  (assert-equal test
+    &[@"[-x | --exclude]... [-v | --verbose]... [-m | --mode]... [-o | --out] [-k | --check] <file>..."
+      @"[-l | --line]... <name> [num]..."]
+    &[(CLI.options-str &many-parser) (CLI.options-str &many-ints-parser)]
+    "the usage line marks what can be repeated")
+
+  (assert-equal test
+    &[@"  <file>...: the files REQUIRED"
+      @"  [num]...: the numbers"
+      @"  [n]: a number"]
+    &[(CLI.pos-line &(CLI.many (CLI.pos-str "file" "the files" true)))
+      (CLI.pos-line &(CLI.many (CLI.pos-int "num" "the numbers" false)))
+      (CLI.pos-line &(CLI.pos-int "n" "a number" false))]
+    "so does the list of positional arguments")
+
+  (assert-true test
+    (Array.all? &(fn [spec] (has? &(many-zsh) spec))
+                &[@"'*--exclude[what to skip]:value:_files'"
+                  @"'*-x[what to skip]:value:_files'"
+                  @"'*-v[say more]'"
+                  @"'--out[the output]:value:_files'"
+                  @"'*:file:_files'"])
+    "zsh keeps offering what can be repeated, and only that")
+
+  (assert-true test
+    (Array.all? &(fn [spec] (has? &(many-app-zsh) spec))
+                &[@"'*--exclude[what to skip]:value:_files'" @"'*:file:_files'"])
+    "an App does so for the selected subcommand"))

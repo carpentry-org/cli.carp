@@ -47,6 +47,9 @@ an integer or floating point option or positional.
 Booleans neither take defaults nor options. If a boolean flag receives a value,
 it will be read as true unless it’s the string `false`.
 
+An option holds one value, and the last one wins if it is given more than once.
+Wrap it in `CLI.many` to keep all of them, see [Several values](#several-values).
+
 An option can carry its value in the same token, as `--name=value` or
 `-n=value`. Only the first `=` separates the two, so `--define=x=1` sets
 `define` to `x=1`.
@@ -93,6 +96,43 @@ will not abort the program on error, instead it will tell you what went wrong
 in a `Result.Error`. If it succeeds, the `Result.Success` contains a `Map` from
 the long flag name (or positional argument name) to the value. The values are
 not in the map if they are unset.
+
+### Several values
+
+`CLI.many` lets an option be given more than once, and lets the last positional
+argument take every operand that is left:
+
+```clojure
+(defn strings [flags name]
+  (Array.copy-map &(fn [v] (CLI.Type.to-str @v))
+                  &(CLI.Type.to-array (Map.get flags name))))
+
+(defn main []
+  (let [p (=> (CLI.new @"formats files")
+              (CLI.add &(CLI.many (CLI.str "exclude" "x" "what to skip" false)))
+              (CLI.add-pos &(CLI.many (CLI.pos-str "file" "the files" true))))]
+    (match (CLI.parse &p)
+      (Result.Success flags)
+        (println* "files: " &(strings &flags "file")
+                  ", skipped: " &(strings &flags "exclude"))
+      (Result.Error msg) (do (IO.errorln &msg) (CLI.usage &p)))))
+```
+
+`tool a.carp -x out b.carp --exclude=vendor` prints:
+
+```
+files: [@"a.carp" @"b.carp"], skipped: [@"out" @"vendor"]
+```
+
+The map holds the values of such an argument as one `CLI.Type.Many`.
+`CLI.Type.to-array` turns it into an `(Array CLI.Type)`, which is empty if the
+argument isn’t in the map. A boolean can be `many` as well: `-vvv` gives three
+values.
+
+A required argument needs at least one value, and a default only counts if no
+value is given. If the option has a list of allowed values, each value is
+checked. A positional argument can’t follow one that takes several values:
+`CLI.parse` returns an error for such a parser, whatever the command line is.
 
 ### Subcommands
 
